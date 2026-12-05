@@ -304,6 +304,17 @@ function enrollAccounting(state, ledgerId, phase) {
 }
 const idx = (state, id) => (state && Array.isArray(state.jobs) ? state.jobs.findIndex(j => j.id === id) : -1);
 
+// Only a verified queue outbox can reopen an admission. A saved stage intent
+// is the point of no automatic replay, even if its provider outcome is unknown.
+function reopenQueueAdmission(state, id, line) {
+  writable(state);
+  const job = get(state, id);
+  if (!/^job-qc[0-9a-f]{22}$/.test(id) || !job || job.line !== line || job.streamId !== id || job.entry !== 'sendto' ||
+      job.status !== 'interrupted' || job.stop?.code !== 'restart' || job.runs.length || job.stages?.length ||
+      owns(job, 'entryAdmission') || owns(job, 'continuation')) return { state, job: null };
+  return start(state, { ...job, at: job.startedAt });
+}
+
 // a job goes out: the record exists from the moment the line is dispatched, as running (entry: the door it came in by)
 function start(state, o) {
   writable(state);
@@ -679,6 +690,6 @@ function forgetVia(mutate, bound, why, at) {
   return ids.length;
 }
 
-module.exports = { start, finish, stage, mark, note, link, again, latest, byStream, boot, list, get, isId, normalizeAll, normJob, summary, retain, checkpoint, claimDecision, refuseDecision, assertWritable: writable, forgetUnfinished, forgetVia,
+module.exports = { start, reopenQueueAdmission, finish, stage, mark, note, link, again, latest, byStream, boot, list, get, isId, normalizeAll, normJob, summary, retain, checkpoint, claimDecision, refuseDecision, assertWritable: writable, forgetUnfinished, forgetVia,
   accounting, observeAccounting, enrollAccounting, decodeEnvelope, encodeEnvelope, prepareEntry, checkpointEntry, entryBootPending, adoptEntry,
   MAX_JOBS, MAX_HELD, MAX_OUTPUT, MAX_TEXT, MAX_NOTES, ENTRIES: Object.keys(ENTRIES) };

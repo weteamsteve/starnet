@@ -165,13 +165,18 @@ function makeHandoffRunner(deps) {
 
   /* onShipped(rec) — the chain runner's hook (chain.js): a job left line rec.lineId clean at a stage that ships to the OUTBOX.
      Decides synchronously whether a hand-off may go and queues it; the target line's job is pumped on its own. */
-  function onShipped(rec) {
+  function onShipped(rec) { return enqueue(rec, null); }
+
+  function onCommittedReceipt(rec, admission) { return enqueue(rec, admission); }
+
+  function enqueue(rec, admission) {
     const r = rec || {};
     if (!r.lineId) return { ok: false, code: 'none' };
     const plan = planOf();
     // the OUTBOX the job landed in (the chain's terminal walk) decides — a line with two OUTBOXes hands on only from the one that sends
     const st = plan ? Pipeline.sendToOf(plan, r.lineId, r.dockId, r.outboxId) : null;
     if (!st) return { ok: false, code: 'none' };   // this line sends nowhere (the common case)
+    if (admission && (admission.lineId !== st.toLine || !/^job-qc[0-9a-f]{22}$/.test(admission.jobId))) return { ok: false, code: 'queue_route_changed' };
     const lin = (r.streamId && lineage.get(String(r.streamId))) || null;   // this job was itself handed on (B → C): its lineage
     const from = lin || { lines: [String(r.lineId)], depth: 0 };
     const lines = from.lines.indexOf(String(r.lineId)) >= 0 ? from.lines.slice() : from.lines.concat([String(r.lineId)]);
@@ -192,7 +197,8 @@ function makeHandoffRunner(deps) {
          the job that produced it, and the weakest verdict along A → B → C wins. Missing anywhere = untrusted entry + host power withheld. */
       entryTrusted: r.entryTrusted === true && (!lin || lin.entryTrusted === true),
       hostPowerKept: r.hostPowerKept === true && (!lin || lin.hostPowerKept === true),
-      unattended: startOf(r)   // W3.1: read now, while the start that shipped it is still the one running
+      unattended: admission ? admission.start : startOf(r),
+      admissionId: admission ? admission.jobId : null, admission
     };
     /* an UNAPPROVED job (chain out.unapproved: a review loop used all its passes without the verdict it waits for, GitHub #122) IS handed
        on — the LOOP sent it on, and SEND TO follows the line — but the frame the next line reads and its job record say nobody approved it */
@@ -208,6 +214,7 @@ function makeHandoffRunner(deps) {
     const held = unattendedHeld(item);
     if (held) return refuse(item, held);
     const s = stateOf(st.toLine);
+    if (item.admissionId && (s.admitting === item.admissionId || s.queue.some(q => q.admissionId === item.admissionId))) return { ok: true, duplicate: true };
     if (s.queue.length >= MAX_PENDING) return refuse(item, say(plan, st.toLine) + ' already has ' + s.queue.length + ' hand-offs waiting behind the one running');
     s.queue.push(item);
     const position = s.queue.length + (s.busy ? 1 : 0);
@@ -220,6 +227,7 @@ function makeHandoffRunner(deps) {
     if (s.busy || !s.queue.length) return;
     const item = s.queue.shift();
     s.busy = true;
+    s.admitting = item.admissionId;
     /* a dispatch that THREW (makeHub, the hub's own entry) is said like every other drop — this module's rule (wave 2 review,
        conveyor-backend-11: it was a console line only). A target record it already started says why instead of staying "running";
        before that, the refusal path writes one on both lines. */
@@ -238,7 +246,7 @@ function makeHandoffRunner(deps) {
           if (!item.entered && item.fromJobId) J.link(item.fromJobId, { line: item.toLine, jobId: item.startedJobId, name: item.toName, refused: why });
         } else refuse(item, why);
       } catch (e2) { warn('[handoff] the failed dispatch could not be recorded: ' + ((e2 && e2.message) || e2)); }
-    }).then(() => { s.busy = false; s.current = null; pump(line); });
+    }).then(() => { s.busy = false; s.current = null; s.admitting = null; pump(line); });
   }
 
   function hubFor(line, s) {
@@ -318,13 +326,18 @@ function makeHandoffRunner(deps) {
     }
     const input = Pipeline.handoffInput({ fromName: item.fromName, original: item.original, output: item.output, files, unapproved: item.unapproved });
 
-    const startedAt = now(), streamId = newStream();
+    if (item.admissionId) {
+      if (!d.authorizeAdmission?.(item.admission)) return { ok: false, code: 'queue_not_authorized' };
+      if (preflight(planOf(), item.toLine, {}) || unattendedHeld(item)) return { ok: false, code: 'queue_held' };
+      if (J.get(item.admissionId) && !d.reopenEmptyAdmission?.(item.admissionId, item.toLine)) return { ok: false, code: 'queue_already_admitted' };
+    }
+    const startedAt = now(), streamId = item.admissionId || newStream();
     lineage.set(streamId, { lines: item.lines.concat([item.toLine]), depth: item.depth, original: item.original, files: files.slice(),
       entryTrusted: item.entryTrusted === true, hostPowerKept: item.hostPowerKept === true });   // line C inherits this job's verdicts
     if (lineage.size > 500) lineage.delete(lineage.keys().next().value);
     // the record keeps the job as it first arrived (`text`) and what the sending line delivered (`handedIn`) apart — never the
     // whole frame, which the record's 2000 characters would cut through what was delivered
-    const job = item.job = lineRunner.open({ id: newJobId(), line: item.toLine, entryIntakeId: item.toIntake, entry: 'sendto', name: nameOf(plan, item.toLine) || item.toName, text: item.original, handedIn: item.output, streamId, at: startedAt,
+    const job = item.job = lineRunner.open({ id: item.admissionId || newJobId(), line: item.toLine, entryIntakeId: item.toIntake, entry: 'sendto', name: nameOf(plan, item.toLine) || item.toName, text: item.original, handedIn: item.output, streamId, at: startedAt,
       from: Object.assign({ line: item.fromLine, jobId: item.fromJobId, name: item.fromName }, item.unapproved ? { unapproved: item.unapproved } : null) });
     const yj = job && (job.record || job);
     if (yj) item.startedJobId = yj.id;   // (a throw from here on finishes THIS record — pump)
@@ -394,7 +407,7 @@ function makeHandoffRunner(deps) {
     return { lines, refused: refused.slice().reverse() };
   }
 
-  return { onShipped, haltAll, inflights, status, _internals: { dispatch, live, lineage, MAX_PENDING, MAX_DEPTH } };
+  return { onShipped, onCommittedReceipt, haltAll, inflights, status, _internals: { dispatch, live, lineage, MAX_PENDING, MAX_DEPTH } };
 }
 
 module.exports = { makeHandoffRunner, MAX_PENDING, MAX_DEPTH };
