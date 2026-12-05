@@ -24,7 +24,7 @@ async function awaitValue(read, label) {
   throw new Error('Timed out: ' + label);
 }
 
-test('timer → Staff Manager → scoped queue → fresh downstream run, with denial retaining the receipt', { timeout: 110000 }, async () => {
+test('timer → Staff Manager → scoped queue → fresh downstream run, with denial retaining the receipt', { timeout: 330000 }, async () => {
   const calls = [];
   const provider = http.createServer((req, res) => {
     if (!req.url.includes('/chat/completions')) {
@@ -42,7 +42,8 @@ test('timer → Staff Manager → scoped queue → fresh downstream run, with de
     });
   });
   await new Promise(resolve => provider.listen(0, '127.0.0.1', resolve));
-  const fixture = SidecarFixture.create({ prefix: 'scheduled-queue-fixture-', env: {
+  // Three cold boots on Windows can contend with scanning and slow disk I/O.
+  const fixture = SidecarFixture.create({ prefix: 'scheduled-queue-fixture-', timeoutMs: 90000, env: {
     STARNET_CRON_TICK_MS: '400', CUSTOM_OPENAI_KEY: 'fixture-only',
     CUSTOM_OPENAI_BASE_URL: 'http://127.0.0.1:' + provider.address().port + '/v1'
   } });
