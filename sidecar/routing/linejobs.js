@@ -306,11 +306,12 @@ const idx = (state, id) => (state && Array.isArray(state.jobs) ? state.jobs.find
 
 // Only a verified queue outbox can reopen an admission. A saved stage intent
 // is the point of no automatic replay, even if its provider outcome is unknown.
-function reopenQueueAdmission(state, id, line) {
+function reopenQueueAdmission(state, id, line, inlineStream) {
   writable(state);
   const job = get(state, id);
-  if (!/^job-qc[0-9a-f]{22}$/.test(id) || !job || job.line !== line || job.streamId !== id || job.entry !== 'sendto' ||
-      job.status !== 'interrupted' || job.stop?.code !== 'restart' || job.runs.length || job.stages?.length ||
+  if (!/^job-qc[0-9a-f]{22}$/.test(id) || !job || job.line !== line ||
+      (inlineStream ? job.streamId !== inlineStream || job.entry !== 'schedule' : job.streamId !== id || job.entry !== 'sendto') ||
+      !(job.status === 'interrupted' && job.stop?.code === 'restart' || inlineStream && job.status === 'running') || job.runs.length || job.stages?.length ||
       owns(job, 'entryAdmission') || owns(job, 'continuation')) return { state, job: null };
   return start(state, { ...job, at: job.startedAt });
 }

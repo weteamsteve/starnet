@@ -7777,21 +7777,59 @@ const lineShipments = makeLineShipments({
 let handoffRunner = null;
 // Dedicated launch-operator binding, outside all model tool interfaces.
 const managedQueue = require('./routing/scheduled-queue-commit.js').makeScheduledQueueCommit({
-  lineId: ENV('SCHEDULED_QUEUE_LINE'), bindingFile: ENV('SCHEDULED_QUEUE_BINDING'), stateDir: WORKSPACES,
-  routeFor: rec => (Pipeline.sendToOf(admit.getPlan(), rec.lineId, rec.dockId, rec.outboxId) || {}).toLine,
-  stopped: () => cronHalted || processFaultQuiesced || updateHolding() || !!routingHold(),
+  lineId: ENV('SCHEDULED_QUEUE_LINE'), inline: ENV('SCHEDULED_QUEUE_MODE') === 'inline',
+  bindingFile: ENV('SCHEDULED_QUEUE_BINDING'), stateDir: WORKSPACES,
+  routeFor: (rec, binding) => rec.inline ? inlineQueueReview.route(rec, binding) :
+    (Pipeline.sendToOf(admit.getPlan(), rec.lineId, rec.dockId, rec.outboxId) || {}).toLine,
+  stopped: () => cronHalted || processFaultQuiesced || _shuttingDown || updateHolding() || !!routingHold(),
   trustedProject: isBlessedRoot,
   warn: m => console.warn(m),
   startedRun: row => {
     const job = LineJobs.get(lineJobsRefresh(), row.jobId);
     if (!job) return null;
+    if (row.rec.inline) {
+      if (job.line !== row.lineId || job.streamId !== row.rec.streamId || job.entry !== 'schedule') throw new Error('invalid inline queue admission ledger');
+      const reviewer = s => s.agentId === row.nextAgentId && s.dockId === row.nextDockId;
+      // Finished jobs retain native run rows in place of stage intents.
+      return (job.stages || []).find(reviewer)?.runId || job.runs.find(reviewer)?.runId || null;
+    }
     if (job.line !== row.lineId || job.streamId !== row.jobId || job.entry !== 'sendto') throw new Error('invalid queue admission ledger');
     return (job.stages || []).find(s => s.entry)?.runId || job.runs.at(-1)?.runId || null;
   },
-  send: row => !!(handoffRunner && handoffRunner.onCommittedReceipt({
+  send: row => row.rec.inline ? inlineQueueReview.send(row) : !!(handoffRunner && handoffRunner.onCommittedReceipt({
     ...row.rec, text: JSON.stringify({ id: row.receiptId, text: row.text }), entryTrusted: false, hostPowerKept: false
   }, row).ok)
 });
+const inlineQueueReview = require('./routing/inline-queue-review.js').makeInlineQueueReview({
+  admit, Pipeline, tag: text => Classify.getTag ? Classify.getTag(text) : undefined,
+  authorize: row => managedQueue.authorizeDispatch(row), config: channelRunConfigFor,
+  held: cfg => !!unattendedHold('routine', { provider: cfg.provider }),
+  savedJob: id => LineJobs.get(lineJobsRefresh(), id),
+  reopen: row => lineJobsSet(state => LineJobs.reopenQueueAdmission(state, row.jobId, row.lineId, row.rec.streamId)),
+  runner: () => lineRunner,
+  runScoped: (start, fn) => asUnattended(start.origin, start.ref, fn, start.start),
+  profile: (row, cfg) => LineRunner.profiles.schedule({ streamId: row.rec.streamId, config: () => cfg,
+    system: cronSystemFor, station: (agentId, dockId) => admit.stationFor(agentId, dockId),
+    routine: { enabledToolsets: [] }, stoppedSaid: hopStoppedSaid, stoppedByYou: hopStoppedByYou }),
+  warn: message => console.warn(message)
+});
+
+function gateScheduledQueueEntry(o) {
+  if (ENV('SCHEDULED_QUEUE_MODE') !== 'inline' || o.runsLine !== true) return null;
+  const placed = cronItems.get(o.runId) || {};
+  const rec = { lineId: placed.lineId, dockId: placed.dockId, agentId: o.agentId, entryRunId: o.runId,
+    streamId: o.streamId, text: o.text, entryUsd: Math.max(0, Number(o.entryUsd) || 0) };
+  if (rec.lineId !== ENV('SCHEDULED_QUEUE_LINE') || !placed.unattended) return null;
+  // Charge the entry once even if its durable receipt has to wait. The resumed
+  // walk still counts the entry towards that occurrence's per-message limit.
+  if (rec.entryUsd) lineSpend.note(rec.lineId, rec.entryUsd);
+  const accepted = managedQueue.onScheduledEntry(rec, placed.unattended);
+  const why = accepted?.ok ? 'the verified receipt is owned by the durable reviewer dispatch' :
+    'the scheduled queue receipt did not authorize review (' + (accepted?.code || 'invalid_context') + ')';
+  // The fire is not proof of receipt delivery. Its linked reviewer job owns
+  // the terminal line result, including after a restart.
+  return { text: o.text, stopped: why, stop: { code: 'refused', why }, hops: [], usd: 0 };
+}
 const chainRunner = makeChainRunner({
   nextAgent: (agentId, ctx) => admit.chainNext(agentId, ctx),
   // LINE BUDGET (2026-08-21): the line's own ceilings off the compiled plan, clamped to the station's global
@@ -9497,7 +9535,7 @@ const cronDriver = makeCronDriver({
   /* THE WORK LINE for a scheduled fire: run the stages drawn downstream of the routine's dock. Same executor,
      same caps, same per-hop crates as a channel message — only the way a hop is executed differs (a routine has
      no chat transcript; its hops ride the routine's own stream so the session shows the whole line). */
-  advanceChain: (o) => lineRunner.runLineJob({ job: (cronItems.get(o.runId) || {}).job, seed: {
+  advanceChain: (o) => gateScheduledQueueEntry(o) || lineRunner.runLineJob({ job: (cronItems.get(o.runId) || {}).job, seed: {
     agentId: o.agentId, dockId: o.dockId ? (admit.dockOf(o.agentId, o.dockId) || undefined) : undefined, text: o.text, originalText: o.originalText, ask: o.ask, signal: o.signal,
     runId: o.runId, streamId: o.streamId || undefined,   // the fire's own stream ('cron-<runId>'): a SEND TO hand-off reads back exactly this fire's runs
     // the entry run's reconciled spend: MAX_CHAIN_USD bounds the WHOLE chain, and stage one is part of the

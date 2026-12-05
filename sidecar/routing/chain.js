@@ -902,7 +902,7 @@ function makeChainRunner(o) {
     // (out.usd stays HOP-ONLY; the ledger is the only place entry + hops are summed across messages).
     const dayLedger = (daySpend && lineId) ? daySpend : null;
     // (a resumed walk's entryUsd is everything the job already paid: the day ledger counted every cent of it when it was spent)
-    if (dayLedger && entryUsd && !R) { try { dayLedger.note(lineId, entryUsd); } catch (e) { failNote('chain.dayLedger.entry', e); } }
+    if (dayLedger && entryUsd && !R && !s.entrySpendRecorded) { try { dayLedger.note(lineId, entryUsd); } catch (e) { failNote('chain.dayLedger.entry', e); } }
 
     /* THE DOCK KEY (multi-bay agents, 2026-09-22). A stage is a NODE { agentId, dockId } — the dock is what the
        walk, the visited set and the brief key on; the agent is who runs. DOCK MODE needs the dock seams

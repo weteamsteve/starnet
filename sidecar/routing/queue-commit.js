@@ -28,7 +28,7 @@ function makeQueueCommit({ load, save, bindingFor, enqueueOnce, trustedProject =
     if (row.state === 'dispatched') return { status: 'duplicate', runId: row.runId };
     const verified = verify(row, row.state !== 'committed');
     if (!verified) return { status: 'denied' };
-    if (row.state !== 'committed') persist({ ...row, target: verified.real, nextLineId: verified.nextLineId, state: 'committed' });
+    if (row.state !== 'committed') persist({ ...row, ...verified.pin, state: 'committed' });
     const admitted = enqueueOnce({ key: 'queue-commit:' + key, lineId: row.nextLineId, receiptId: row.id, text: row.text });
     if (!admitted || !ID.test(admitted.runId || '')) throw new Error('durable dispatch not acknowledged');
     persist({ ...row, state: 'dispatched', runId: admitted.runId });
@@ -48,7 +48,9 @@ function makeQueueCommit({ load, save, bindingFor, enqueueOnce, trustedProject =
     const info = io.lstatSync(absolute);
     if (real !== absolute || !trustedProject(root) || !relative || relative === '..' || relative.startsWith('..' + path.sep) || path.isAbsolute(relative) ||
         !info.isFile() || info.nlink !== 1) return null;
-    if (row.target && (row.target !== real || row.nextLineId !== binding.nextLineId)) return null;
+    const pin = { target: real, nextLineId: binding.nextLineId };
+    if (binding.nextDockId) Object.assign(pin, { nextDockId: binding.nextDockId, nextAgentId: binding.nextAgentId });
+    if (row.target && Object.keys(pin).some(k => row[k] !== pin[k])) return null;
     // A single encoded Markdown comment carries no arbitrary Markdown structure.
     // Reconciliation tests an exact whole line and fails closed on conflicts.
     const prefix = '<!-- starnet-receipt:' + key + ':';
@@ -62,12 +64,12 @@ function makeQueueCommit({ load, save, bindingFor, enqueueOnce, trustedProject =
       if (!create) throw new Error('verified receipt missing from queue');
       // Pin the first authorized target before any change, including when the
       // queue write lands but the committed journal write does not.
-      if (!row.target) save(key, { ...row, target: real, nextLineId: binding.nextLineId });
+      if (!row.target) save(key, { ...row, ...pin });
       writeFileDurable({ fs: io, path, mode: info.mode & 0o777 }, real, current + '\n' + marker + '\n');
     }
     const verified = found(io.readFileSync(real, 'utf8'));
     if (verified.length !== 1 || verified[0] !== marker) throw new Error('queue readback failed');
-    return { real, nextLineId: binding.nextLineId };
+    return { pin };
   }
   return { commit, verify };
 }
